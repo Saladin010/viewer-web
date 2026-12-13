@@ -1,6 +1,9 @@
 node_modules
 dist
-public
+public/*
+!public/assets/
+public/assets/*
+!public/assets/og-default.jpg
 .DS_Store
 .npmrc
 .claude

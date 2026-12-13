@@ -5,6 +5,87 @@ import type { CropBoundsDto, RoomTransformDto } from './types';
 
 export const GLB_ENTITY_NAME = 'glbModel';
 
+type OwnedRoomEntity = Entity & {
+    __containerAsset?: Asset | null;
+    __roomKey?: string;
+    __instanceId?: string;
+    gsplat?: { asset?: Asset };
+};
+
+const disposedEntities = new WeakSet<Entity>();
+const disposedAssets = new WeakSet<Asset>();
+
+export const getOwnedContainerAsset = (entity: Entity | null | undefined): Asset | null => {
+    if (!entity) return null;
+    const owned = entity as OwnedRoomEntity;
+    return owned.__containerAsset ?? owned.gsplat?.asset ?? null;
+};
+
+export const getRoomOwnershipKey = (entity: Entity | null | undefined): string | undefined => {
+    if (!entity) return undefined;
+    const owned = entity as OwnedRoomEntity;
+    return owned.__roomKey ?? owned.__instanceId;
+};
+
+export const claimRoomEntityOwnership = (entity: Entity, roomKey: string, asset?: Asset | null): Asset | null => {
+    const owned = entity as OwnedRoomEntity;
+    owned.__roomKey = roomKey;
+    owned.__instanceId = roomKey;
+    if (asset !== undefined && asset !== null) {
+        owned.__containerAsset = asset;
+    }
+    return getOwnedContainerAsset(entity);
+};
+
+export const findInitialUnownedGlbEntity = (app: AppBase): Entity | null => {
+    const children = app.root?.children ?? [];
+    for (const child of children) {
+        if (child.name === GLB_ENTITY_NAME && !getRoomOwnershipKey(child as Entity)) {
+            return child as Entity;
+        }
+    }
+    return (app.root?.findByName(GLB_ENTITY_NAME) as Entity | null) ?? null;
+};
+
+export const disposeAssetOnce = (app: AppBase, asset: Asset | null | undefined): boolean => {
+    if (!asset || disposedAssets.has(asset)) return false;
+    disposedAssets.add(asset);
+    try {
+        if (app.assets) {
+            app.assets.remove(asset);
+        }
+    } catch {
+        // app.assets may already be torn down during full viewer destruction
+    }
+    try {
+        asset.unload();
+    } catch {
+        // ignore double or post-device-loss unload errors
+    }
+    return true;
+};
+
+export const disposeOwnedRoomEntity = (
+    app: AppBase,
+    entity: Entity | null | undefined,
+    explicitAsset?: Asset | null
+): void => {
+    const owned = entity as OwnedRoomEntity | null | undefined;
+    const asset = explicitAsset ?? getOwnedContainerAsset(entity);
+    disposeAssetOnce(app, asset);
+    if (owned?.gsplat?.asset && owned.gsplat.asset !== asset) {
+        disposeAssetOnce(app, owned.gsplat.asset);
+    }
+    if (owned) {
+        owned.__containerAsset = null;
+        owned.__roomKey = undefined;
+    }
+    if (entity && !disposedEntities.has(entity)) {
+        disposedEntities.add(entity);
+        entity.destroy();
+    }
+};
+
 const LOCAL_CLIP_SPECS: [number, number, number, number][] = [
     [0, 1, 0, 0], // minX -> +X
     [1, -1, 0, 0], // maxX -> -X
@@ -47,10 +128,7 @@ const toSixTupleBounds = (
  * Compute world-space clipping planes from local-space 6-DOF crop bounds
  * transformed by the entity's world matrix.
  */
-export const computeLocalCropPlanes = (
-    worldTransform: Mat4,
-    bounds?: CropBoundsDto | number[] | null
-): Plane[] => {
+export const computeLocalCropPlanes = (worldTransform: Mat4, bounds?: CropBoundsDto | number[] | null): Plane[] => {
     const tuple = toSixTupleBounds(bounds);
     if (!tuple) return [];
 
@@ -118,15 +196,28 @@ export const applyTransformToEntity = (
             Number(transform.rotationEulerDeg[2]) || 0
         );
     }
-    if (typeof transform.scale === 'number' && Number.isFinite(transform.scale)) {
-        const s = Math.max(0.01, transform.scale);
+    if (
+        Array.isArray(transform.scaleAxes) &&
+        transform.scaleAxes.length === 3 &&
+        transform.scaleAxes.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+    ) {
+        entity.setLocalScale(
+            Math.max(0.01, Math.min(100, transform.scaleAxes[0])),
+            Math.max(0.01, Math.min(100, transform.scaleAxes[1])),
+            Math.max(0.01, Math.min(100, transform.scaleAxes[2]))
+        );
+    } else if (typeof transform.scale === 'number' && Number.isFinite(transform.scale)) {
+        const s = Math.max(0.01, Math.min(100, transform.scale));
         entity.setLocalScale(s, s, s);
     }
 };
 
 export const isGlbUrl = (url: string): boolean => {
     try {
-        const pathname = new URL(url, typeof window !== 'undefined' ? window.location.href : 'http://localhost').pathname.toLowerCase();
+        const pathname = new URL(
+            url,
+            typeof window !== 'undefined' ? window.location.href : 'http://localhost'
+        ).pathname.toLowerCase();
         return pathname.endsWith('.glb');
     } catch {
         return url.split(/[?#]/)[0].toLowerCase().endsWith('.glb');
@@ -135,7 +226,8 @@ export const isGlbUrl = (url: string): boolean => {
 
 export const extractFilename = (url: string, fallback: string): string => {
     try {
-        const pathname = new URL(url, typeof window !== 'undefined' ? window.location.href : 'http://localhost').pathname;
+        const pathname = new URL(url, typeof window !== 'undefined' ? window.location.href : 'http://localhost')
+            .pathname;
         return pathname.split('/').pop() || fallback;
     } catch {
         const clean = url.split(/[?#]/)[0];
@@ -186,10 +278,17 @@ export const loadGlbEntity = (
     const asset = new Asset(assetName, 'container', { url, filename: assetName });
 
     return new Promise<{ entity: Entity; asset: Asset }>((resolve, reject) => {
+        if (cancelled?.()) {
+            reject(new Error('loadGlbEntity: the viewer was destroyed while loading'));
+            return;
+        }
+
+        let settled = false;
         asset.on('load', () => {
+            if (settled) return;
+            settled = true;
             if (cancelled?.()) {
-                app.assets.remove(asset);
-                asset.unload();
+                disposeAssetOnce(app, asset);
                 reject(new Error('loadGlbEntity: the viewer was destroyed while loading'));
                 return;
             }
@@ -198,9 +297,9 @@ export const loadGlbEntity = (
             containerEntity.name = assetName;
             applyUnlitMaterials(containerEntity);
 
-            const wrapper = new Entity(GLB_ENTITY_NAME, app);
+            const wrapper = new Entity(GLB_ENTITY_NAME, app) as OwnedRoomEntity;
             wrapper.addChild(containerEntity);
-            (wrapper as Entity & { __containerAsset?: Asset }).__containerAsset = asset;
+            wrapper.__containerAsset = asset;
             app.root.addChild(wrapper);
             resolve({ entity: wrapper, asset });
         });
@@ -218,7 +317,9 @@ export const loadGlbEntity = (
         }
 
         asset.on('error', (err) => {
-            console.log(err);
+            if (settled) return;
+            settled = true;
+            disposeAssetOnce(app, asset);
             reject(typeof err === 'string' ? new Error(err) : err);
         });
 
@@ -238,7 +339,7 @@ export const loadGlbEntityWithTransform = async (
 ): Promise<{ entity: Entity; asset: Asset }> => {
     const { entity, asset } = await loadGlbEntity(app, url, filename, progressCallback, cancelled);
     if (instanceId) {
-        (entity as Entity & { __instanceId?: string }).__instanceId = instanceId;
+        claimRoomEntityOwnership(entity, instanceId, asset);
     }
     if (transform) {
         applyTransformToEntity(entity, transform);
@@ -247,22 +348,10 @@ export const loadGlbEntityWithTransform = async (
 };
 
 export const disposeRoomEntities = (app: AppBase): void => {
-    const targets = app.root.children.filter(
-        (child) => child.name === 'gsplat' || child.name === GLB_ENTITY_NAME
-    );
+    const targets = app.root.children.filter((child) => child.name === 'gsplat' || child.name === GLB_ENTITY_NAME);
 
     for (const entity of targets) {
-        const gsplatComp = (entity as Entity & { gsplat?: { asset?: Asset } }).gsplat;
-        if (gsplatComp?.asset) {
-            app.assets.remove(gsplatComp.asset);
-            gsplatComp.asset.unload();
-        }
-        const containerAsset = (entity as Entity & { __containerAsset?: Asset }).__containerAsset;
-        if (containerAsset) {
-            app.assets.remove(containerAsset);
-            containerAsset.unload();
-        }
-        entity.destroy();
+        disposeOwnedRoomEntity(app, entity as Entity);
     }
 };
 

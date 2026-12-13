@@ -1,21 +1,32 @@
 import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 
-import { BoundingBox, Mat4, Vec3 } from 'playcanvas';
+import { BoundingBox, Entity, Mat4, Vec3 } from 'playcanvas';
 
 import {
+    FurnitureAssetCache,
+    applyTransformToEntity,
     buildPropertyIndexMaps,
+    buildReloadEmptyUrl,
+    buildWhatsAppInquiryUrl,
     clampPointToBox,
+    computeBrandTokens,
     computeLocalCropPlanes,
     computeOrbitPoseForBound,
     extractPreviewPropertyId,
     fetchPropertyAssemblyPreview,
     fetchPublicShare,
+    getStatusRibbonInfo,
+    groupStagedFurnitureByRoom,
     loadRealEstateBootstrap,
     normalizePropertyPayload,
+    normalizeRoomTransform,
     normalizeRoomsToScenes,
     normalizeSceneConfig,
-    runBoundedConcurrency
+    renewPropertyShareOrPreview,
+    runBoundedConcurrency,
+    shouldShowFurnishedToggle,
+    shouldStartEmptyFromUrl
 } from '../dist/realestate.js';
 
 describe('RealEstate3D Multi-Room Assembly Engine', () => {
@@ -102,7 +113,10 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
         assert.ok(normalized.scenesByKey instanceof Map);
         assert.ok(normalized.sceneItemsByKey instanceof Map);
         assert.strictEqual(normalized.scenesByKey.get('inst-kitchen')?.sourceScanId, 'scan-2');
-        assert.strictEqual(normalized.sceneItemsByKey.get('inst-living')?.hotspots?.[0]?.targetInstanceId, 'inst-kitchen');
+        assert.strictEqual(
+            normalized.sceneItemsByKey.get('inst-living')?.hotspots?.[0]?.targetInstanceId,
+            'inst-kitchen'
+        );
         assert.strictEqual(normalized.sceneConfig.defaultSceneId, 'inst-living');
     });
 
@@ -152,13 +166,15 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
     });
 
     it('fetches authenticated property assembly preview from /api/v1/properties/{id}/assembly', async () => {
-        const url = new URL('https://app.test/viewer.html?previewPropertyId=prop-99&jwt=tok_99&apiBaseUrl=https://api.test');
+        const url = new URL(
+            'https://app.test/viewer.html?previewPropertyId=prop-99&apiBaseUrl=https://orcaz.runasp.net#jwt=tok_99'
+        );
         assert.strictEqual(extractPreviewPropertyId(url), 'prop-99');
 
         let seenAuth = '';
         global.fetch = mock.fn(async (reqUrl, opts) => {
             seenAuth = opts?.headers?.Authorization || '';
-            assert.strictEqual(reqUrl, 'https://api.test/api/v1/properties/prop-99/assembly');
+            assert.strictEqual(reqUrl, 'https://orcaz.runasp.net/api/v1/properties/prop-99/assembly');
             return {
                 ok: true,
                 status: 200,
@@ -193,7 +209,24 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
             };
         });
 
-        const result = await loadRealEstateBootstrap(url);
+        const prevWindow = global.window;
+        global.window = {
+            parent: null,
+            location: { href: url.href },
+            history: { state: null, replaceState: () => undefined },
+            FlutterBridge: { getJwtToken: async () => 'tok_99' }
+        };
+        global.window.parent = global.window;
+        let result;
+        try {
+            result = await loadRealEstateBootstrap(url);
+        } finally {
+            if (prevWindow === undefined) {
+                delete global.window;
+            } else {
+                global.window = prevWindow;
+            }
+        }
         assert.strictEqual(seenAuth, 'Bearer tok_99');
         assert.strictEqual(result.mode, 'preview');
         assert.strictEqual(result.property.assemblyMode, 'MultiRoom');
@@ -210,11 +243,15 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
                     title: 'Legacy',
                     assemblyMode: 'SingleScan',
                     rooms: [{ roomId: 'r1', roomLabel: 'R1', modelUrl: 'https://r2/r1.sog' }],
-                    sceneConfig: { defaultSceneId: 'r1', eyeHeightMeters: 1.6, scenes: [{ roomId: 'r1', roomLabel: 'R1' }] }
+                    sceneConfig: {
+                        defaultSceneId: 'r1',
+                        eyeHeightMeters: 1.6,
+                        scenes: [{ roomId: 'r1', roomLabel: 'R1' }]
+                    }
                 })
             };
         });
-        const legacy = await fetchPublicShare('tok_leg', 'https://api.test');
+        const legacy = await fetchPublicShare('tok_leg', 'https://orcaz.runasp.net');
         assert.strictEqual(legacy.assemblyMode, 'SingleScan');
 
         // Direct fetchPropertyAssemblyPreview sanity
@@ -223,7 +260,7 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
             status: 200,
             json: async () => ({ propertyId: 'prop-99', assembly: { rooms: [] } })
         }));
-        const emptyAssembly = await fetchPropertyAssemblyPreview('prop-99', 'https://api.test', null);
+        const emptyAssembly = await fetchPropertyAssemblyPreview('prop-99', 'https://orcaz.runasp.net', null);
         assert.strictEqual(emptyAssembly.assemblyMode, 'MultiRoom');
         assert.strictEqual(emptyAssembly.scenes.length, 0);
     });
@@ -305,5 +342,300 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
             mobileDist >= desktopDist && mobileDist <= desktopDist * 1.6,
             `Expected mobileDist (${mobileDist}) in [desktopDist (${desktopDist}), ${desktopDist * 1.6}]`
         );
+    });
+
+    it('normalizes and applies non-uniform scaleAxes with legacy scalar scale fallback', () => {
+        const withAxes = normalizeRoomTransform({
+            position: [1, 0, -2],
+            rotationEulerDeg: [0, 90, 0],
+            scale: 1.5,
+            scaleAxes: [2.0, 1.0, 1.5]
+        });
+        assert.deepStrictEqual(withAxes, {
+            position: [1, 0, -2],
+            rotationEulerDeg: [0, 90, 0],
+            scale: 1.5,
+            scaleAxes: [2.0, 1.0, 1.5]
+        });
+
+        const legacyOnly = normalizeRoomTransform({
+            position: [0, 0, 0],
+            rotationEulerDeg: [0, 0, 0],
+            scale: 1.25,
+            scaleAxes: null
+        });
+        assert.deepStrictEqual(legacyOnly, {
+            position: [0, 0, 0],
+            rotationEulerDeg: [0, 0, 0],
+            scale: 1.25
+        });
+
+        const entity = new Entity('room-test');
+        applyTransformToEntity(entity, withAxes);
+        const s1 = entity.getLocalScale();
+        assert.deepStrictEqual([s1.x, s1.y, s1.z], [2.0, 1.0, 1.5]);
+
+        applyTransformToEntity(entity, legacyOnly);
+        const s2 = entity.getLocalScale();
+        assert.deepStrictEqual([s2.x, s2.y, s2.z], [1.25, 1.25, 1.25]);
+    });
+
+    it('normalizes listingStatus, branding, stagedFurniture Map<roomInstanceId, ...>, and renews furniture URLs', async () => {
+        const normalized = normalizePropertyPayload({
+            propertyId: 'prop-b',
+            title: 'فيلا النرجس',
+            listingStatus: 'Reserved',
+            branding: {
+                displayName: 'شركة النيل العقارية',
+                logoUrl: 'https://r2.example.com/logo.webp',
+                primaryColor: '#0F766E',
+                accentColor: 'invalid-hex',
+                whatsAppNumber: '+201001234567'
+            },
+            rooms: [
+                {
+                    instanceId: 'room-a',
+                    roomId: 'r1',
+                    roomLabel: 'الريسبشن',
+                    signedModelUrl: 'https://r2.example.com/room-a.glb'
+                },
+                {
+                    instanceId: 'room-b',
+                    roomId: 'r2',
+                    roomLabel: 'المعيشة',
+                    signedModelUrl: 'https://r2.example.com/room-b.glb'
+                }
+            ],
+            stagedFurniture: [
+                {
+                    instanceId: 'furn-1',
+                    furnitureAssetId: 'asset-sofa',
+                    roomInstanceId: 'room-a',
+                    transform: { position: [1, 0, 2], rotationEulerDeg: [0, 90, 0], scale: 1 },
+                    label: 'كنبة',
+                    dimensionsMeters: { width: 2.2, depth: 0.95, height: 0.85 },
+                    signedModelUrl: 'https://r2.example.com/sofa-old.glb'
+                },
+                {
+                    instanceId: 'furn-2',
+                    furnitureAssetId: 'asset-chair',
+                    roomInstanceId: 'room-a',
+                    transform: { position: [2, 0, 2], rotationEulerDeg: [0, 0, 0], scale: 1 },
+                    signedModelUrl: 'https://r2.example.com/chair-old.glb'
+                },
+                {
+                    instanceId: 'furn-3',
+                    furnitureAssetId: 'asset-sofa',
+                    roomInstanceId: 'room-b',
+                    transform: { position: [5, 0, 1], rotationEulerDeg: [0, 180, 0], scale: 1 },
+                    signedModelUrl: 'https://r2.example.com/sofa-old.glb'
+                }
+            ]
+        });
+
+        assert.strictEqual(normalized.listingStatus, 'Reserved');
+        assert.deepStrictEqual(normalized.branding, {
+            displayName: 'شركة النيل العقارية',
+            logoUrl: 'https://r2.example.com/logo.webp',
+            primaryColor: '#0F766E',
+            accentColor: null,
+            whatsAppNumber: '+201001234567'
+        });
+        assert.strictEqual(normalized.stagedFurniture?.length, 3);
+        assert.deepStrictEqual(normalized.stagedFurniture[0]?.dimensionsMeters, {
+            width: 2.2,
+            depth: 0.95,
+            height: 0.85
+        });
+        assert.ok(normalized.stagedFurnitureByRoom instanceof Map);
+        assert.strictEqual(normalized.stagedFurnitureByRoom.get('room-a')?.length, 2);
+        assert.strictEqual(normalized.stagedFurnitureByRoom.get('room-b')?.length, 1);
+
+        const regrouped = groupStagedFurnitureByRoom(normalized.stagedFurniture);
+        assert.strictEqual(regrouped.get('room-a')?.[0]?.instanceId, 'furn-1');
+
+        // Verify renewPropertyShareOrPreview updates stagedFurniture signed URLs in-place
+        global.fetch = mock.fn(async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                propertyId: 'prop-b',
+                title: 'فيلا النرجس',
+                rooms: [],
+                stagedFurniture: [
+                    {
+                        instanceId: 'furn-1',
+                        furnitureAssetId: 'asset-sofa',
+                        roomInstanceId: 'room-a',
+                        transform: { position: [1, 0, 2], rotationEulerDeg: [0, 90, 0], scale: 1 },
+                        signedModelUrl: 'https://r2.example.com/sofa-fresh.glb'
+                    },
+                    {
+                        instanceId: 'furn-2',
+                        furnitureAssetId: 'asset-chair',
+                        roomInstanceId: 'room-a',
+                        transform: { position: [2, 0, 2], rotationEulerDeg: [0, 0, 0], scale: 1 },
+                        signedModelUrl: 'https://r2.example.com/chair-fresh.glb'
+                    },
+                    {
+                        instanceId: 'furn-3',
+                        furnitureAssetId: 'asset-sofa',
+                        roomInstanceId: 'room-b',
+                        transform: { position: [5, 0, 1], rotationEulerDeg: [0, 180, 0], scale: 1 },
+                        signedModelUrl: 'https://r2.example.com/sofa-fresh.glb'
+                    }
+                ]
+            })
+        }));
+
+        const renewed = await renewPropertyShareOrPreview(
+            normalized,
+            'https://viewer-web.pages.dev/?token=tok_b'
+        );
+        assert.strictEqual(renewed.stagedFurniture?.[0]?.signedModelUrl, 'https://r2.example.com/sofa-fresh.glb');
+        assert.strictEqual(normalized.stagedFurniture?.[0]?.signedModelUrl, 'https://r2.example.com/sofa-fresh.glb');
+        assert.strictEqual(
+            normalized.stagedFurnitureByRoom?.get('room-b')?.[0]?.signedModelUrl,
+            'https://r2.example.com/sofa-fresh.glb'
+        );
+    });
+
+    it('FurnitureAssetCache handles ref-counted sharing, in-flight eviction disposal, .catch cleanup, and 403 retry', async () => {
+        const disposed = [];
+        const loaded = [];
+        const fakeApp = {
+            assets: {
+                add: () => undefined,
+                remove: () => undefined,
+                load: () => undefined
+            }
+        };
+
+        // 1. Shared asset ref-counting: preserves while refCount > 0, disposes on refCount === 0
+        const cache = new FurnitureAssetCache({
+            app: fakeApp,
+            loadAsset: async (assetId, url) => {
+                const asset = { id: assetId, url, unload: () => undefined };
+                loaded.push(asset);
+                return asset;
+            },
+            disposeAsset: (_app, asset) => {
+                disposed.push(asset.id);
+            }
+        });
+
+        const a1 = await cache.acquire('sofa-1', 'https://r2.example.com/sofa.glb');
+        const a2 = await cache.acquire('sofa-1', 'https://r2.example.com/sofa.glb');
+        assert.strictEqual(a1, a2);
+        assert.strictEqual(cache.getRefCount('sofa-1'), 2);
+        assert.strictEqual(loaded.length, 1);
+
+        cache.release('sofa-1');
+        assert.strictEqual(cache.getRefCount('sofa-1'), 1);
+        assert.strictEqual(disposed.length, 0);
+
+        cache.release('sofa-1');
+        assert.strictEqual(cache.getRefCount('sofa-1'), 0);
+        assert.strictEqual(cache.has('sofa-1'), false);
+        assert.deepStrictEqual(disposed, ['sofa-1']);
+
+        // 2. Evicted (aborted / released) while inFlight disposes immediately on resolution
+        let resolveInFlight;
+        const inFlightDisposed = [];
+        const cacheInFlight = new FurnitureAssetCache({
+            app: fakeApp,
+            loadAsset: () =>
+                new Promise((resolve) => {
+                    resolveInFlight = resolve;
+                }),
+            disposeAsset: (_app, asset) => {
+                inFlightDisposed.push(asset.id);
+            }
+        });
+
+        const ac = new AbortController();
+        const pending = cacheInFlight.acquire('table-1', 'https://r2.example.com/table.glb', ac.signal);
+        assert.strictEqual(cacheInFlight.getRefCount('table-1'), 1);
+        ac.abort();
+        await assert.rejects(pending, /aborted/i);
+        assert.strictEqual(cacheInFlight.getRefCount('table-1'), 0);
+
+        // Underlying load finishes after abort -> must dispose immediately and not stay cached
+        resolveInFlight({ id: 'table-1', unload: () => undefined });
+        await new Promise((r) => setTimeout(r, 10));
+        assert.deepStrictEqual(inFlightDisposed, ['table-1']);
+        assert.strictEqual(cacheInFlight.has('table-1'), false);
+
+        // 3. Failed load does not poison cache, and 403 triggers single URL renewal retry
+        let attempt = 0;
+        let renewCalls = 0;
+        const cacheRetry = new FurnitureAssetCache({
+            app: fakeApp,
+            renewUrl: async () => {
+                renewCalls++;
+                return 'https://r2.example.com/lamp-renewed.glb';
+            },
+            loadAsset: async (assetId, url) => {
+                attempt++;
+                if (attempt === 1) throw new Error('HTTP 500 temporary');
+                if (attempt === 2) throw new Error('HTTP 403 Forbidden');
+                return { id: assetId, url, unload: () => undefined };
+            }
+        });
+
+        await assert.rejects(cacheRetry.acquire('lamp-1', 'https://r2.example.com/lamp.glb'), /500/);
+        assert.strictEqual(cacheRetry.has('lamp-1'), false);
+
+        const recovered = await cacheRetry.acquire('lamp-1', 'https://r2.example.com/lamp.glb');
+        assert.strictEqual(renewCalls, 1);
+        assert.strictEqual(recovered.url, 'https://r2.example.com/lamp-renewed.glb');
+    });
+
+    it('computes WCAG AA brand contrast tokens, conditional Empty/Furnished toggle, status ribbon, and Reload Empty URL', () => {
+        const darkBrand = computeBrandTokens({
+            displayName: 'Nile',
+            primaryColor: '#0F766E',
+            accentColor: '#F59E0B'
+        });
+        assert.strictEqual(darkBrand.primary, '#0F766E');
+        assert.strictEqual(darkBrand.brandAccent, '#F59E0B');
+        assert.strictEqual(darkBrand.brandPrimaryContrast, '#ffffff');
+
+        const brightBrand = computeBrandTokens({
+            displayName: 'Emerald',
+            primaryColor: '#10B981',
+            accentColor: '#38BDF8'
+        });
+        assert.strictEqual(brightBrand.brandPrimaryContrast, '#0f172a');
+
+        const emptyProp = normalizePropertyPayload({ propertyId: 'p1', rooms: [], stagedFurniture: [] });
+        assert.strictEqual(shouldShowFurnishedToggle(emptyProp), false);
+        assert.strictEqual(getStatusRibbonInfo(emptyProp), null);
+
+        const stagedProp = normalizePropertyPayload({
+            propertyId: 'p2',
+            listingStatus: 'Sold',
+            rooms: [],
+            stagedFurniture: [
+                {
+                    instanceId: 'f1',
+                    furnitureAssetId: 'a1',
+                    roomInstanceId: 'r1',
+                    signedModelUrl: 'https://r2.example.com/a1.glb'
+                }
+            ]
+        });
+        assert.strictEqual(shouldShowFurnishedToggle(stagedProp), true);
+        assert.strictEqual(getStatusRibbonInfo(stagedProp)?.status, 'Sold');
+
+        assert.strictEqual(buildWhatsAppInquiryUrl('', 'شقة'), null);
+        assert.strictEqual(buildWhatsAppInquiryUrl(null, 'شقة'), null);
+        const wa = buildWhatsAppInquiryUrl('+201001234567', 'شقة النرجس');
+        assert.ok(wa?.startsWith('https://wa.me/201001234567?text='));
+
+        const reloadEmptyUrl = buildReloadEmptyUrl('https://viewer-web.pages.dev/?token=abc');
+        assert.strictEqual(reloadEmptyUrl, 'https://viewer-web.pages.dev/?token=abc&furnished=0');
+        assert.strictEqual(shouldStartEmptyFromUrl(reloadEmptyUrl), true);
+        assert.strictEqual(shouldStartEmptyFromUrl('https://viewer-web.pages.dev/?token=abc'), false);
     });
 });

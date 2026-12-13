@@ -7,6 +7,7 @@ export interface RoomTransformDto {
     position: [number, number, number];
     rotationEulerDeg: [number, number, number];
     scale: number;
+    scaleAxes?: [number, number, number] | null;
 }
 
 export interface CameraPoseDto {
@@ -68,6 +69,32 @@ export interface SceneModelDto {
 
 export type AssemblyMode = 'MultiRoom' | 'SingleScan';
 
+export type ListingStatus = 'Available' | 'Reserved' | 'Sold' | 'Rented';
+
+export interface PropertyBrandingDto {
+    displayName: string;
+    logoUrl?: string | null;
+    primaryColor?: string | null;
+    accentColor?: string | null;
+    whatsAppNumber?: string | null;
+}
+
+export interface StagedFurnitureDimensionsDto {
+    width: number;
+    depth: number;
+    height: number;
+}
+
+export interface StagedFurnitureDto {
+    instanceId: string;
+    furnitureAssetId: string;
+    roomInstanceId: string;
+    transform: RoomTransformDto;
+    label?: string | null;
+    dimensionsMeters?: StagedFurnitureDimensionsDto | null;
+    signedModelUrl: string;
+}
+
 export interface PropertyPublicShareDto {
     scanId?: string;
     propertyId: string;
@@ -92,6 +119,10 @@ export interface PropertyPublicShareDto {
     eyeHeightMeters?: number | null;
     scenes: SceneModelDto[];
     thumbnailUrl?: string;
+    listingStatus?: ListingStatus;
+    branding?: PropertyBrandingDto | null;
+    stagedFurniture?: StagedFurnitureDto[];
+    stagedFurnitureByRoom?: Map<string, StagedFurnitureDto[]>;
     sceneConfig: SceneConfigurationDto;
     scenesByKey?: Map<string, SceneModelDto>;
     sceneItemsByKey?: Map<string, SceneItemDto>;

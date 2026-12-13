@@ -3,12 +3,16 @@ import type {
     CameraPoseDto,
     CropBoundsDto,
     HotspotDto,
+    ListingStatus,
+    PropertyBrandingDto,
     PropertyPublicShareDto,
     RealEstateBootstrapResult,
     RoomTransformDto,
     SceneConfigurationDto,
     SceneItemDto,
-    SceneModelDto
+    SceneModelDto,
+    StagedFurnitureDimensionsDto,
+    StagedFurnitureDto
 } from './types';
 
 type RawJson = Record<string, unknown>;
@@ -83,10 +87,23 @@ export function normalizeRoomTransform(rawTransform: unknown): RoomTransformDto 
     const rawScale = Array.isArray(obj.scale) ? Number(obj.scale[0]) : Number(obj.scale);
     const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
 
+    let scaleAxes: [number, number, number] | undefined;
+    if (Array.isArray(obj.scaleAxes) && obj.scaleAxes.length === 3) {
+        const parsedAxes = obj.scaleAxes.map((n) => Number(n));
+        if (parsedAxes.every((n) => Number.isFinite(n) && n > 0)) {
+            scaleAxes = [
+                Math.max(0.01, Math.min(100, parsedAxes[0])),
+                Math.max(0.01, Math.min(100, parsedAxes[1])),
+                Math.max(0.01, Math.min(100, parsedAxes[2]))
+            ];
+        }
+    }
+
     return {
         position: [pos[0], pos[1], pos[2]],
         rotationEulerDeg: [rot[0], rot[1], rot[2]],
-        scale
+        scale,
+        ...(scaleAxes ? { scaleAxes } : {})
     };
 }
 
@@ -181,7 +198,8 @@ export function normalizeSceneConfig(
                 };
             }
 
-            let cropBounds: CropBoundsDto | undefined = normalizeCropBounds(item.cropBounds) ?? modelFallback?.cropBounds;
+            let cropBounds: CropBoundsDto | undefined =
+                normalizeCropBounds(item.cropBounds) ?? modelFallback?.cropBounds;
             let floorEulerDeg: number[] | undefined = Array.isArray(item.floorEulerDeg)
                 ? item.floorEulerDeg.map(Number)
                 : undefined;
@@ -281,6 +299,109 @@ export function buildPropertyIndexMaps(property: PropertyPublicShareDto): {
     return { scenesByKey, sceneItemsByKey };
 }
 
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+export function normalizeListingStatus(rawStatus: unknown): ListingStatus {
+    if (rawStatus === 'Reserved' || rawStatus === 'Sold' || rawStatus === 'Rented' || rawStatus === 'Available') {
+        return rawStatus;
+    }
+    if (rawStatus === 'Active') {
+        return 'Available';
+    }
+    return 'Available';
+}
+
+export function normalizeBranding(rawBranding: unknown, fallbackDisplayName = ''): PropertyBrandingDto | null {
+    const obj = asRecord(rawBranding);
+    if (!obj) {
+        return fallbackDisplayName
+            ? {
+                  displayName: fallbackDisplayName,
+                  logoUrl: null,
+                  primaryColor: null,
+                  accentColor: null,
+                  whatsAppNumber: null
+              }
+            : null;
+    }
+
+    const displayName = asString(obj.displayName).trim() || fallbackDisplayName;
+    const rawLogo = typeof obj.logoUrl === 'string' ? obj.logoUrl.trim() : '';
+    const rawPrimary = typeof obj.primaryColor === 'string' ? obj.primaryColor.trim() : '';
+    const rawAccent = typeof obj.accentColor === 'string' ? obj.accentColor.trim() : '';
+    const rawWhatsApp = typeof obj.whatsAppNumber === 'string' ? obj.whatsAppNumber.trim() : '';
+
+    return {
+        displayName,
+        logoUrl: rawLogo || null,
+        primaryColor: HEX_COLOR_RE.test(rawPrimary) ? rawPrimary : null,
+        accentColor: HEX_COLOR_RE.test(rawAccent) ? rawAccent : null,
+        whatsAppNumber: rawWhatsApp || null
+    };
+}
+
+function normalizeFurnitureDimensions(rawDims: unknown): StagedFurnitureDimensionsDto | null {
+    const obj = asRecord(rawDims);
+    if (!obj) return null;
+    const w = Number(obj.width ?? obj.widthMeters);
+    const d = Number(obj.depth ?? obj.depthMeters);
+    const h = Number(obj.height ?? obj.heightMeters);
+    if (!Number.isFinite(w) || !Number.isFinite(d) || !Number.isFinite(h) || w <= 0 || d <= 0 || h <= 0) {
+        return null;
+    }
+    return {
+        width: w,
+        depth: d,
+        height: h
+    };
+}
+
+export function normalizeStagedFurniture(rawItems: unknown): StagedFurnitureDto[] {
+    if (!Array.isArray(rawItems)) return [];
+    const normalized: StagedFurnitureDto[] = [];
+    for (const rawItem of rawItems) {
+        const obj = asRecord(rawItem);
+        if (!obj) continue;
+        const instanceId = asString(obj.instanceId).trim();
+        const furnitureAssetId = asString(obj.furnitureAssetId).trim();
+        const roomInstanceId = asString(obj.roomInstanceId).trim();
+        const signedModelUrl = asString(obj.signedModelUrl).trim() || asString(obj.modelUrl).trim();
+        if (!instanceId || !furnitureAssetId || !roomInstanceId || !signedModelUrl) continue;
+
+        const transform = normalizeRoomTransform(obj.transform) ?? {
+            position: [0, 0, 0],
+            rotationEulerDeg: [0, 0, 0],
+            scale: 1
+        };
+        const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : null;
+        const dimensionsMeters = normalizeFurnitureDimensions(obj.dimensionsMeters);
+
+        normalized.push({
+            instanceId,
+            furnitureAssetId,
+            roomInstanceId,
+            transform,
+            ...(label !== null ? { label } : {}),
+            ...(dimensionsMeters !== null ? { dimensionsMeters } : {}),
+            signedModelUrl
+        });
+    }
+    return normalized;
+}
+
+export function groupStagedFurnitureByRoom(items: readonly StagedFurnitureDto[]): Map<string, StagedFurnitureDto[]> {
+    const grouped = new Map<string, StagedFurnitureDto[]>();
+    for (const item of items) {
+        let bucket = grouped.get(item.roomInstanceId);
+        if (!bucket) {
+            bucket = [];
+            grouped.set(item.roomInstanceId, bucket);
+        }
+        bucket.push(item);
+    }
+    return grouped;
+}
+
 function resolveAssemblyMode(rawMode: unknown, scenes: SceneModelDto[]): AssemblyMode {
     if (rawMode === 'MultiRoom' || rawMode === 'SingleScan') {
         return rawMode;
@@ -290,11 +411,8 @@ function resolveAssemblyMode(rawMode: unknown, scenes: SceneModelDto[]): Assembl
 
 export function normalizePropertyPayload(rawInput: unknown): PropertyPublicShareDto {
     const raw = asRecord(rawInput) ?? {};
-    const rawScenes = Array.isArray(raw.scenes) && raw.scenes.length > 0
-        ? raw.scenes
-        : Array.isArray(raw.rooms)
-          ? raw.rooms
-          : [];
+    const rawScenes =
+        Array.isArray(raw.scenes) && raw.scenes.length > 0 ? raw.scenes : Array.isArray(raw.rooms) ? raw.rooms : [];
     const scenes = normalizeRoomsToScenes(rawScenes);
 
     const defaultInstanceId = typeof raw.defaultInstanceId === 'string' ? raw.defaultInstanceId : null;
@@ -302,12 +420,20 @@ export function normalizePropertyPayload(rawInput: unknown): PropertyPublicShare
 
     const sceneConfig = normalizeSceneConfig(raw.sceneConfig, scenes, defaultInstanceId, eyeHeightMeters);
     const assemblyMode = resolveAssemblyMode(raw.assemblyMode, scenes);
+    const listingStatus = normalizeListingStatus(raw.listingStatus);
+    const branding = normalizeBranding(raw.branding, asString(raw.officeContactName));
+    const stagedFurniture = normalizeStagedFurniture(raw.stagedFurniture);
+    const stagedFurnitureByRoom = groupStagedFurnitureByRoom(stagedFurniture);
 
     const data: PropertyPublicShareDto = {
         ...(raw as unknown as PropertyPublicShareDto),
         assemblyMode,
         defaultInstanceId: defaultInstanceId ?? sceneConfig.defaultSceneId ?? null,
         eyeHeightMeters: eyeHeightMeters ?? sceneConfig.eyeHeightMeters ?? 1.6,
+        listingStatus,
+        branding,
+        stagedFurniture,
+        stagedFurnitureByRoom,
         scenes,
         sceneConfig
     };
@@ -319,22 +445,39 @@ export function normalizePropertyPayload(rawInput: unknown): PropertyPublicShare
     return data;
 }
 
+const approvedApi = 'https://orcaz.runasp.net';
+const dashboardOrigin = 'https://dashboard-angular-4gb.pages.dev';
+
+function deploymentApi(): string {
+    const value =
+        typeof window !== 'undefined' && (window as Window & { REALESTATE3D_API_BASE?: string }).REALESTATE3D_API_BASE;
+    if (typeof value === 'string') {
+        try {
+            const parsed = new URL(value);
+            if (parsed.protocol === 'https:' && (value === parsed.origin || value === parsed.origin + '/')) {
+                return parsed.origin;
+            }
+        } catch {
+            return approvedApi;
+        }
+    }
+    return approvedApi;
+}
+
 export function resolveApiBaseUrl(url: URL): string {
-    const fromQuery = url.searchParams.get('apiBaseUrl') || url.searchParams.get('api');
-    if (fromQuery) {
-        return fromQuery.replace(/\/+$/, '');
-    }
+    const requested = url.searchParams.get('apiBaseUrl') || url.searchParams.get('api');
+    return requested === approvedApi ? approvedApi : deploymentApi();
+}
 
-    const win = typeof window !== 'undefined' ? (window as unknown as { REALESTATE3D_API_BASE?: string }) : null;
-    if (win?.REALESTATE3D_API_BASE) {
-        return win.REALESTATE3D_API_BASE.replace(/\/+$/, '');
-    }
-
-    if (typeof window !== 'undefined' && window.location) {
-        return window.location.origin;
-    }
-
-    return 'https://orcaz.runasp.net';
+function apiUrl(base: string, path: string): string {
+    const url = new URL(path, base);
+    if (
+        (base !== approvedApi && base !== deploymentApi()) ||
+        url.origin !== base ||
+        !url.pathname.startsWith('/api/v1/')
+    )
+        throw new Error('Invalid API destination');
+    return url.href;
 }
 
 export function extractShareToken(url: URL): string | null {
@@ -354,51 +497,74 @@ export function extractPreviewPropertyId(url: URL): string | null {
     return url.searchParams.get('previewPropertyId') || url.searchParams.get('propertyId') || null;
 }
 
+function consumeFragment(url: URL): string | null {
+    const params = new URLSearchParams(url.hash.slice(1));
+    if (!params.has('jwt')) return null;
+    url.hash = '';
+    if (typeof window !== 'undefined') window.history.replaceState(window.history.state, '', url.pathname + url.search);
+    return params.get('jwt');
+}
+
 export async function getPreviewJwtToken(url: URL): Promise<string | null> {
-    const flutterBridge =
-        typeof window !== 'undefined'
-            ? (window as unknown as { FlutterBridge?: { getJwtToken?: () => Promise<string | null> } }).FlutterBridge
-            : undefined;
-    if (flutterBridge?.getJwtToken) {
+    const fragment = consumeFragment(url);
+    if (typeof window === 'undefined' || extractShareToken(url)) return null;
+    const bridge = (window as Window & { FlutterBridge?: { getJwtToken?: () => Promise<string | null> } })
+        .FlutterBridge;
+    if (bridge?.getJwtToken) {
         try {
-            const token = await flutterBridge.getJwtToken();
-            if (token) return token;
-        } catch (e) {
-            console.warn('[RealEstate3D] FlutterBridge.getJwtToken() failed:', e);
+            const token = await bridge.getJwtToken();
+            if (typeof token === 'string' && token.trim()) return token;
+        } catch {
+            // A standalone preview may still have a fragment.
         }
     }
+    if (fragment || window.parent === window) return fragment;
+    const parent = window.parent;
+    return new Promise((resolve) => {
+        const finish = (token: string | null) => {
+            clearTimeout(timer);
+            window.removeEventListener('message', listener);
+            window.removeEventListener('pagehide', dispose);
+            resolve(token);
+        };
+        const dispose = () => finish(null);
+        const listener = (event: MessageEvent) => {
+            if (event.source !== parent || event.origin !== dashboardOrigin) return;
+            const data = event.data;
+            if (
+                data?.type === 'REALESTATE3D_AUTH_TOKEN' &&
+                typeof data.token === 'string' &&
+                data.token.trim() &&
+                Object.keys(data).length === 2
+            )
+                finish(data.token);
+        };
+        const timer = setTimeout(dispose, 5000);
+        window.addEventListener('message', listener);
+        window.addEventListener('pagehide', dispose);
+        parent.postMessage({ type: 'REALESTATE3D_REQUEST_TOKEN' }, dashboardOrigin);
+    });
+}
 
-    const fromQuery = url.searchParams.get('jwt') || url.searchParams.get('auth');
-    if (fromQuery) return fromQuery;
-
-    if (typeof window !== 'undefined' && window.localStorage) {
-        const stored = localStorage.getItem('jwt') || localStorage.getItem('access_token');
-        if (stored) return stored;
-    }
-
-    if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
-        const tokenFromMessage = await new Promise<string | null>((resolve) => {
-            const timer = setTimeout(() => resolve(null), 500);
-            const listener = (event: MessageEvent) => {
-                const payload = asRecord(event.data);
-                if (payload && payload.type === 'REALESTATE3D_AUTH_TOKEN') {
-                    clearTimeout(timer);
-                    window.removeEventListener('message', listener);
-                    resolve(asString(payload.token) || null);
-                }
-            };
-            window.addEventListener('message', listener);
-            window.parent.postMessage({ type: 'REALESTATE3D_REQUEST_TOKEN' }, '*');
+export async function recordPublicShareView(token: string, apiBaseUrl: string): Promise<void> {
+    const beaconUrl = apiUrl(apiBaseUrl, `/api/v1/public/share/${encodeURIComponent(token)}/view`);
+    if (typeof fetch !== 'function') return;
+    try {
+        // Single transport, single attempt: never retry ambiguous failures
+        await fetch(beaconUrl, {
+            method: 'POST',
+            keepalive: true,
+            headers: {
+                Accept: 'application/json'
+            }
         });
-
-        if (tokenFromMessage) return tokenFromMessage;
+    } catch {
+        // Beacon failures must never disrupt viewer experience
     }
-
-    return null;
 }
 
 export async function fetchPublicShare(token: string, apiBaseUrl: string): Promise<PropertyPublicShareDto> {
-    const shareUrl = `${apiBaseUrl}/api/v1/public/share/${token}`;
+    const shareUrl = apiUrl(apiBaseUrl, `/api/v1/public/share/${encodeURIComponent(token)}`);
     const response = await fetch(shareUrl, {
         headers: {
             Accept: 'application/json'
@@ -410,20 +576,7 @@ export async function fetchPublicShare(token: string, apiBaseUrl: string): Promi
     }
 
     const raw = (await response.json()) as unknown;
-    const data = normalizePropertyPayload(raw);
-
-    const beaconUrl = `${apiBaseUrl}/api/v1/public/share/${token}/view`;
-    try {
-        if (typeof navigator !== 'undefined' && navigator.sendBeacon) {
-            navigator.sendBeacon(beaconUrl);
-        } else {
-            fetch(beaconUrl, { method: 'POST', keepalive: true }).catch((): void => undefined);
-        }
-    } catch {
-        // Beacon failures must never disrupt viewer experience
-    }
-
-    return data;
+    return normalizePropertyPayload(raw);
 }
 
 export async function fetchAuthenticatedPreview(
@@ -431,7 +584,7 @@ export async function fetchAuthenticatedPreview(
     apiBaseUrl: string,
     jwtToken: string | null
 ): Promise<PropertyPublicShareDto> {
-    const previewUrl = `${apiBaseUrl}/api/v1/scans/${scanId}/preview`;
+    const previewUrl = apiUrl(apiBaseUrl, `/api/v1/scans/${encodeURIComponent(scanId)}/preview`);
     const headers: Record<string, string> = {
         Accept: 'application/json'
     };
@@ -439,7 +592,7 @@ export async function fetchAuthenticatedPreview(
         headers.Authorization = `Bearer ${jwtToken}`;
     }
 
-    const response = await fetch(previewUrl, { headers });
+    const response = await fetch(previewUrl, { headers, redirect: 'error' });
 
     if (!response.ok) {
         throw new Error(`Failed to load scan preview (HTTP ${response.status}): ${response.statusText}`);
@@ -493,7 +646,7 @@ export async function fetchPropertyAssemblyPreview(
     apiBaseUrl: string,
     jwtToken: string | null
 ): Promise<PropertyPublicShareDto> {
-    const assemblyUrl = `${apiBaseUrl}/api/v1/properties/${propertyId}/assembly`;
+    const assemblyUrl = apiUrl(apiBaseUrl, `/api/v1/properties/${encodeURIComponent(propertyId)}/assembly`);
     const headers: Record<string, string> = {
         Accept: 'application/json'
     };
@@ -501,7 +654,7 @@ export async function fetchPropertyAssemblyPreview(
         headers.Authorization = `Bearer ${jwtToken}`;
     }
 
-    const response = await fetch(assemblyUrl, { headers });
+    const response = await fetch(assemblyUrl, { headers, redirect: 'error' });
 
     if (!response.ok) {
         throw new Error(`Failed to load property assembly (HTTP ${response.status}): ${response.statusText}`);
@@ -525,6 +678,11 @@ export async function fetchPropertyAssemblyPreview(
         eyeHeightMeters
     );
 
+    const stagedFurniture = normalizeStagedFurniture(assembly.stagedFurniture);
+    const stagedFurnitureByRoom = groupStagedFurnitureByRoom(stagedFurniture);
+    const listingStatus = normalizeListingStatus(studio.listingStatus);
+    const branding = normalizeBranding(studio.branding, 'المكتب الرئيسي');
+
     const adapted: PropertyPublicShareDto = {
         propertyId: asString(studio.propertyId) || propertyId,
         title: asString(studio.propertyTitle) || 'معاينة تجميع الشقة',
@@ -539,13 +697,17 @@ export async function fetchPropertyAssemblyPreview(
         bathroomsCount: 1,
         finishingType: 'معاينة التجميع',
         publicDescription: 'معاينة الشقة المجمعة قبل النشر',
-        officeContactName: 'المكتب الرئيسي',
-        officeContactPhone: '',
+        officeContactName: branding?.displayName || 'المكتب الرئيسي',
+        officeContactPhone: branding?.whatsAppNumber || '',
         captureMode: 'RoomByRoom',
         dollhouseSupported: true,
         assemblyMode: 'MultiRoom',
         defaultInstanceId: defaultInstanceId ?? sceneConfig.defaultSceneId ?? null,
         eyeHeightMeters: eyeHeightMeters ?? sceneConfig.eyeHeightMeters ?? 1.6,
+        listingStatus,
+        branding,
+        stagedFurniture,
+        stagedFurnitureByRoom,
         scenes,
         sceneConfig
     };
@@ -555,6 +717,189 @@ export async function fetchPropertyAssemblyPreview(
     adapted.sceneItemsByKey = sceneItemsByKey;
 
     return adapted;
+}
+
+type PropertyAccessContext =
+    | { mode: 'public'; token: string; apiBaseUrl: string; url: URL }
+    | { mode: 'assembly-preview'; propertyId: string; apiBaseUrl: string; url: URL; jwtToken: string | null }
+    | { mode: 'scan-preview'; scanId: string; apiBaseUrl: string; url: URL; jwtToken: string | null };
+
+const propertyAccessContexts = new WeakMap<PropertyPublicShareDto, PropertyAccessContext>();
+
+function registerPropertyAccessContext(property: PropertyPublicShareDto, ctx: PropertyAccessContext): void {
+    propertyAccessContexts.set(property, ctx);
+}
+
+function buildAccessContextFromUrl(
+    rawUrl?: string | URL,
+    jwtToken: string | null = null
+): PropertyAccessContext | null {
+    const url =
+        rawUrl instanceof URL
+            ? rawUrl
+            : new URL(rawUrl || (typeof window !== 'undefined' ? window.location.href : 'http://localhost'));
+    const apiBaseUrl = resolveApiBaseUrl(url);
+    const shareToken = extractShareToken(url);
+    if (shareToken) {
+        return { mode: 'public', token: shareToken, apiBaseUrl, url };
+    }
+    const previewPropertyId = extractPreviewPropertyId(url);
+    if (previewPropertyId) {
+        return { mode: 'assembly-preview', propertyId: previewPropertyId, apiBaseUrl, url, jwtToken };
+    }
+    const previewScanId = extractPreviewScanId(url);
+    if (previewScanId) {
+        return { mode: 'scan-preview', scanId: previewScanId, apiBaseUrl, url, jwtToken };
+    }
+    return null;
+}
+
+export function isSignedModelUrlExpired(modelUrl: string, bufferMs = 30_000): boolean {
+    if (!modelUrl) return false;
+    try {
+        const parsed = new URL(modelUrl, typeof window !== 'undefined' ? window.location.href : 'http://localhost');
+        let amzDate = '';
+        let amzExpires = '';
+        parsed.searchParams.forEach((v, k) => {
+            const lower = k.toLowerCase();
+            if (lower === 'x-amz-date') amzDate = v;
+            else if (lower === 'x-amz-expires') amzExpires = v;
+        });
+        if (!amzDate || !amzExpires) return false;
+        const m = amzDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+        if (!m) return false;
+        const expiresSec = Number(amzExpires);
+        if (!Number.isFinite(expiresSec) || expiresSec <= 0) return false;
+        const issuedMs = Date.UTC(
+            Number(m[1]),
+            Number(m[2]) - 1,
+            Number(m[3]),
+            Number(m[4]),
+            Number(m[5]),
+            Number(m[6])
+        );
+        return Date.now() + bufferMs >= issuedMs + expiresSec * 1000;
+    } catch {
+        return false;
+    }
+}
+
+export function findSceneModelByIdentity(
+    property: PropertyPublicShareDto,
+    roomKey: string,
+    referenceModel?: SceneModelDto | null
+): SceneModelDto | null {
+    const scenes = property.scenes || [];
+    if (referenceModel?.instanceId) {
+        const byInstance = scenes.find((s) => s.instanceId === referenceModel.instanceId);
+        if (byInstance) return byInstance;
+    }
+    if (referenceModel?.sourceScanId && referenceModel?.roomId) {
+        const bySourceAndRoom = scenes.find(
+            (s) => s.sourceScanId === referenceModel.sourceScanId && s.roomId === referenceModel.roomId
+        );
+        if (bySourceAndRoom) return bySourceAndRoom;
+    }
+    const byMap = property.scenesByKey?.get(roomKey);
+    if (byMap) return byMap;
+
+    const byKey = scenes.find((s) => (s.instanceId || s.sceneId) === roomKey || s.sceneId === roomKey);
+    if (byKey) return byKey;
+
+    if (referenceModel?.roomId) {
+        const matches = scenes.filter((s) => s.roomId === referenceModel.roomId);
+        if (matches.length === 1) return matches[0];
+    }
+    return null;
+}
+
+function syncStagedFurnitureUrls(target: PropertyPublicShareDto, refreshed: PropertyPublicShareDto): void {
+    if (!Array.isArray(refreshed.stagedFurniture)) return;
+    if (!Array.isArray(target.stagedFurniture)) {
+        target.stagedFurniture = refreshed.stagedFurniture;
+        target.stagedFurnitureByRoom = groupStagedFurnitureByRoom(target.stagedFurniture);
+        return;
+    }
+
+    const freshByInstance = new Map<string, string>();
+    const freshByAsset = new Map<string, string>();
+    for (const item of refreshed.stagedFurniture) {
+        if (item.signedModelUrl) {
+            freshByInstance.set(item.instanceId, item.signedModelUrl);
+            if (!freshByAsset.has(item.furnitureAssetId)) {
+                freshByAsset.set(item.furnitureAssetId, item.signedModelUrl);
+            }
+        }
+    }
+
+    for (const item of target.stagedFurniture) {
+        const nextUrl = freshByInstance.get(item.instanceId) ?? freshByAsset.get(item.furnitureAssetId);
+        if (nextUrl) {
+            item.signedModelUrl = nextUrl;
+        }
+    }
+    target.stagedFurnitureByRoom = groupStagedFurnitureByRoom(target.stagedFurniture);
+}
+
+export async function renewPropertyShareOrPreview(
+    property: PropertyPublicShareDto,
+    fallbackUrl?: string | URL,
+    overrideJwt?: string | null
+): Promise<PropertyPublicShareDto> {
+    const ctx = propertyAccessContexts.get(property) ?? buildAccessContextFromUrl(fallbackUrl, overrideJwt ?? null);
+    if (!ctx) {
+        throw new Error('Cannot renew model URLs without an active share or preview access context.');
+    }
+
+    // Read-only renewal via the original access mode (never fires a view beacon)
+    if (ctx.mode === 'public') {
+        const refreshed = await fetchPublicShare(ctx.token, ctx.apiBaseUrl);
+        syncStagedFurnitureUrls(property, refreshed);
+        registerPropertyAccessContext(refreshed, ctx);
+        return refreshed;
+    }
+
+    let token = overrideJwt ?? ctx.jwtToken;
+    const fetchPreview = () =>
+        ctx.mode === 'assembly-preview'
+            ? fetchPropertyAssemblyPreview(ctx.propertyId, ctx.apiBaseUrl, token)
+            : fetchAuthenticatedPreview(ctx.scanId, ctx.apiBaseUrl, token);
+
+    try {
+        const refreshed = await fetchPreview();
+        syncStagedFurnitureUrls(property, refreshed);
+        registerPropertyAccessContext(refreshed, { ...ctx, jwtToken: token });
+        return refreshed;
+    } catch (err) {
+        // Attempt in-memory bridge/parent token re-acquisition if available (never from URL/storage)
+        const freshToken = await getPreviewJwtToken(ctx.url);
+        if (freshToken && freshToken !== token) {
+            token = freshToken;
+            const refreshed = await fetchPreview();
+            syncStagedFurnitureUrls(property, refreshed);
+            registerPropertyAccessContext(refreshed, { ...ctx, jwtToken: token });
+            return refreshed;
+        }
+        throw err;
+    }
+}
+
+export async function renewSceneModel(
+    property: PropertyPublicShareDto,
+    roomKey: string,
+    referenceModel?: SceneModelDto | null,
+    fallbackUrl?: string | URL,
+    overrideJwt?: string | null
+): Promise<SceneModelDto | null> {
+    const refreshed = await renewPropertyShareOrPreview(property, fallbackUrl, overrideJwt);
+    for (const existing of property.scenes || []) {
+        const key = existing.instanceId || existing.sceneId;
+        const updated = findSceneModelByIdentity(refreshed, key, existing);
+        if (updated?.signedModelUrl) {
+            existing.signedModelUrl = updated.signedModelUrl;
+        }
+    }
+    return findSceneModelByIdentity(refreshed, roomKey, referenceModel);
 }
 
 export async function loadRealEstateBootstrap(rawUrl?: string | URL): Promise<RealEstateBootstrapResult> {
@@ -567,8 +912,10 @@ export async function loadRealEstateBootstrap(rawUrl?: string | URL): Promise<Re
     // 1. Public Share Mode
     const shareToken = extractShareToken(url);
     if (shareToken) {
-        console.log(`[RealEstate3D] Bootstrapping in Public Mode for token: ${shareToken}`);
+        consumeFragment(url);
         const property = await fetchPublicShare(shareToken, apiBaseUrl);
+        void recordPublicShareView(shareToken, apiBaseUrl);
+        registerPropertyAccessContext(property, { mode: 'public', token: shareToken, apiBaseUrl, url });
         const activeSceneId =
             property.defaultInstanceId ||
             property.sceneConfig?.defaultSceneId ||
@@ -585,9 +932,15 @@ export async function loadRealEstateBootstrap(rawUrl?: string | URL): Promise<Re
     // 2. Authenticated Property Assembly Preview Mode
     const previewPropertyId = extractPreviewPropertyId(url);
     if (previewPropertyId) {
-        console.log(`[RealEstate3D] Bootstrapping in Property Assembly Preview Mode for: ${previewPropertyId}`);
         const jwt = await getPreviewJwtToken(url);
         const property = await fetchPropertyAssemblyPreview(previewPropertyId, apiBaseUrl, jwt);
+        registerPropertyAccessContext(property, {
+            mode: 'assembly-preview',
+            propertyId: previewPropertyId,
+            apiBaseUrl,
+            url,
+            jwtToken: jwt
+        });
         const activeSceneId =
             property.defaultInstanceId ||
             property.sceneConfig?.defaultSceneId ||
@@ -604,9 +957,15 @@ export async function loadRealEstateBootstrap(rawUrl?: string | URL): Promise<Re
     // 3. Authenticated Single-Scan Preview Mode
     const previewScanId = extractPreviewScanId(url);
     if (previewScanId) {
-        console.log(`[RealEstate3D] Bootstrapping in Authenticated Preview Mode for scan: ${previewScanId}`);
         const jwt = await getPreviewJwtToken(url);
         const property = await fetchAuthenticatedPreview(previewScanId, apiBaseUrl, jwt);
+        registerPropertyAccessContext(property, {
+            mode: 'scan-preview',
+            scanId: previewScanId,
+            apiBaseUrl,
+            url,
+            jwtToken: jwt
+        });
         const activeSceneId = property.sceneConfig?.defaultSceneId || property.scenes[0]?.sceneId || '';
         return {
             mode: 'preview',
