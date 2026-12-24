@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it, mock } from 'node:test';
 
 import { BoundingBox, Entity, Mat4, Vec3 } from 'playcanvas';
@@ -13,6 +14,7 @@ import {
     computeBrandTokens,
     computeLocalCropPlanes,
     computeOrbitPoseForBound,
+    escapeHtml,
     extractPreviewPropertyId,
     fetchPropertyAssemblyPreview,
     fetchPublicShare,
@@ -637,5 +639,26 @@ describe('RealEstate3D Multi-Room Assembly Engine', () => {
         assert.strictEqual(reloadEmptyUrl, 'https://viewer-web.pages.dev/?token=abc&furnished=0');
         assert.strictEqual(shouldStartEmptyFromUrl(reloadEmptyUrl), true);
         assert.strictEqual(shouldStartEmptyFromUrl('https://viewer-web.pages.dev/?token=abc'), false);
+    });
+
+    it('escapes XSS payloads, localizes status ribbons (AR/EN), and contains zero emojis in hud.ts', () => {
+        const escaped = escapeHtml('<img src=x onerror="alert(1)">&\'');
+        assert.strictEqual(escaped, '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&amp;&#39;');
+
+        const reservedProp = normalizePropertyPayload({ propertyId: 'p-res', listingStatus: 'Reserved', rooms: [] });
+        assert.strictEqual(getStatusRibbonInfo(reservedProp)?.shortLabel, 'محجوز');
+        assert.strictEqual(getStatusRibbonInfo(reservedProp, 'en')?.shortLabel, 'Reserved');
+        assert.strictEqual(getStatusRibbonInfo(reservedProp, 'en')?.label, 'Currently Reserved');
+
+        const soldProp = normalizePropertyPayload({ propertyId: 'p-sold', listingStatus: 'Sold', rooms: [] });
+        assert.strictEqual(getStatusRibbonInfo(soldProp, 'en')?.shortLabel, 'Sold');
+
+        const rentedProp = normalizePropertyPayload({ propertyId: 'p-rent', listingStatus: 'Rented', rooms: [] });
+        assert.strictEqual(getStatusRibbonInfo(rentedProp, 'en')?.shortLabel, 'Rented');
+
+        const hudSource = fs.readFileSync(new URL('../src/realestate/hud.ts', import.meta.url), 'utf8');
+        const emojiMatches = hudSource.match(/\p{Extended_Pictographic}/gu) || [];
+        assert.deepStrictEqual(emojiMatches, [], `Unexpected emojis in hud.ts: ${emojiMatches.join(', ')}`);
+        assert.ok(hudSource.includes('إعادة التحميل بدون أثاث (Reload Empty)'));
     });
 });
